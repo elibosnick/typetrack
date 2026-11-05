@@ -54,6 +54,12 @@ Quit it completely and open it again. Then check the menu:
 
 If it's there, you're installed.
 
+### Updating an existing installation
+
+Close any open TypeTrack window before replacing `TypeTrack.lua`, then reopen it
+from the Scripts menu. Confirm the title says **TypeTrack 0.9.1**. A window left
+open during the file replacement continues to run the old code.
+
 ---
 
 ## Using it
@@ -102,7 +108,20 @@ If it's there, you're installed.
 
 Generated clips are named `TT <first words>` and coloured **orange**, so you can
 find them, select them all, and delete them in one pass if you want to start
-over. Your subtitle track is never modified.
+over. Subtitle text and timing are not edited. The default **Hide source
+subtitles** option disables that track after success; you can enable it again
+from its track header.
+
+You can leave TypeTrack open between shots. If you are generating over a range
+that already has typography, delete the old typography yourself or choose a new
+empty destination track first. The destination must be completely empty, including
+any clips before or after the requested range. This protects existing clips if
+Resolve inserts at an unexpected point.
+
+The **Refresh** button beside Source Subtitle Track updates that list; Preview
+and Generate also check it automatically. If a changed list contains multiple
+tracks, TypeTrack asks you to check the selected track and press the button again.
+Your style settings stay selected.
 
 ---
 
@@ -142,9 +161,23 @@ tracks speech closely, but it can drift a beat on a long fragment.
 **The menu item isn't there.** The file is in the wrong folder, or Resolve
 wasn't fully restarted. Check the path in Step 2 character by character.
 
-**"STOPPED — nothing was written."** The destination track already has clips in
-the way. That's the safety guard doing its job. Add an empty track and point the
-destination selector at it.
+**“STOPPED” with a destination-track warning.** Choose a completely empty track
+and point the destination selector at it. Clips before or after the requested
+range count too. TypeTrack protects occupied tracks before its temporary probe.
+
+**A clip has the wrong duration, or an import fails.** TypeTrack now stops and
+attempts to remove the bad output. Read the full status message: it reports
+completed clips and any cleanup that Resolve refused. Copy the message into a
+bug report before trying again.
+
+**“Complete or clear” the In/Out points.** Only one end of a marked range is set.
+Set the other end or clear the marks, then try again. TypeTrack refuses to replace
+a single mark because it cannot reliably restore that state afterwards.
+
+**The timeline still contains a huge or blank clip from an older version.**
+Updating the script does not delete existing material. Inspect that clip and
+remove it yourself if it is unwanted. The repair only cleans up clips created
+by its current run.
 
 **The clips landed on the wrong track.** The destination selector is pointing
 somewhere else. See step 4.
@@ -158,13 +191,16 @@ run it again; errors print there. Copy that text into an issue.
 
 ---
 
-## What it will never do to your timeline
+## How it protects your timeline
 
 - It never deletes or edits your subtitles.
 - It never touches your source media.
-- It refuses to write over existing clips — it checks first and stops.
-- It puts your In/Out points and track locks back exactly as it found them.
-- If it fails partway, what it already made stays valid and nothing else moves.
+- It protects occupied tracks and requires an empty destination before generating.
+- It verifies inserted clip position and duration, plus the Fusion output wiring.
+- It restores your In/Out points and track locks, and reports if Resolve refuses.
+- It stops on failure and attempts to remove the failed clip; the status message
+  reports completed clips and any cleanup problem.
 
 It also never talks to the internet. No account, no licence server, no
 telemetry, no AI service. It works on a plane.
+

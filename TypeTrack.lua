@@ -1,7 +1,7 @@
 --[[
 ================================================================================
   TypeTrack  --  automatic editorial typography for DaVinci Resolve
-  Version 0.9.0
+  Version 0.9.1
   MIT License. See LICENSE.
 
   WHAT IT DOES
@@ -37,8 +37,8 @@
 
     1. Every track except the destination is locked for the duration of
        generation (locked tracks are not rippled), then restored exactly.
-    2. The destination track must be empty across every range TypeTrack is
-       about to write to, or it refuses to write anything at all.
+    2. The destination must be completely empty. Occupied video tracks are
+       protected before even the temporary destination probe is inserted.
 
   It never touches the subtitle track or source media.
 ================================================================================
@@ -46,7 +46,7 @@
 
 local TT = {
   NAME    = "TypeTrack",
-  VERSION = "0.9.0",
+  VERSION = "0.9.1",
 }
 
 --------------------------------------------------------------------------------
@@ -110,6 +110,11 @@ local function round(x)
   return math.floor(x + 0.5)
 end
 
+local function validFrame(n)
+  return type(n) == "number" and n == n and n >= 0
+      and n < 2147483647 and n == math.floor(n)
+end
+
 -- Fusion supplies bmd.wait; fall back to a spin if it is missing.
 local function sleep(sec)
   if bmd and bmd.wait then
@@ -131,15 +136,47 @@ local function readSubtitleTrack(timeline, trackIndex)
   for _, it in ipairs(items) do
     local text = trim((it:GetName() or ""):gsub("[\r\n]+", " "))
     if text ~= "" then
+      local startF, stopF = it:GetStart(), it:GetEnd()
+      if not validFrame(startF) or not validFrame(stopF) or stopF <= startF then
+        return nil, "A subtitle has invalid timing. Repair or regenerate the subtitle track before generating typography."
+      end
       out[#out + 1] = {
         text  = text,
-        start = it:GetStart(),
-        stop  = it:GetEnd(),
+        start = startF,
+        stop  = stopF,
       }
     end
   end
   table.sort(out, function(a, b) return a.start < b.start end)
   return out
+end
+
+-- The grouping limit cannot split a single subtitle item. Reject impossible or
+-- unexpectedly long source items before any timeline edits instead of turning
+-- corrupt subtitle bounds into a multi-hour Fusion composition.
+local function validateSubtitleRanges(subs, tlStart, fps, maxSeconds)
+  if not validFrame(tlStart) or type(fps) ~= "number" or fps ~= fps
+      or fps <= 0 or fps > 240 or type(maxSeconds) ~= "number"
+      or maxSeconds ~= maxSeconds or maxSeconds < 1 or maxSeconds > 60 then
+    return false, "Cannot determine a safe timeline frame rate or duration limit."
+  end
+  local previousStop
+  for i, s in ipairs(subs) do
+    if not validFrame(s.start) or not validFrame(s.stop)
+        or s.start < tlStart or s.stop <= s.start then
+      return false, "Subtitle " .. i .. " has invalid start/end frames. Repair its timing first."
+    end
+    if s.stop - s.start > math.ceil(maxSeconds * fps) then
+      return false, string.format("Subtitle %d lasts %.2f seconds, exceeding Maximum Duration (%.2fs). "
+        .. "Check its end point, split the subtitle, or increase Maximum Duration (up to 60s).",
+        i, (s.stop - s.start) / fps, maxSeconds)
+    end
+    if previousStop and s.start < previousStop then
+      return false, "Subtitle " .. i .. " overlaps the previous subtitle. Repair the overlap before generating typography."
+    end
+    previousStop = s.stop
+  end
+  return true
 end
 
 --------------------------------------------------------------------------------
@@ -927,34 +964,37 @@ local COLOR_ORDER = { "Red", "Yellow", "Cyan", "Green", "Magenta" }
 -- 7. TIMELINE WRITER
 --------------------------------------------------------------------------------
 
--- Find which video track a freshly inserted item landed on.
+-- Identify our exact item, not another clip with coincidentally equal timing.
+local function itemId(item)
+  local id = item and item:GetUniqueId()
+  if not id or id == "" then error("Resolve did not identify the inserted clip.") end
+  return id
+end
+
 local function trackOfItem(timeline, item)
-  local target = item:GetStart()
+  local target = itemId(item)
   for v = 1, timeline:GetTrackCount("video") do
     for _, it in ipairs(timeline:GetItemListInTrack("video", v) or {}) do
-      if it:GetStart() == target and it:GetDuration() == item:GetDuration() then
-        return v
-      end
+      if itemId(it) == target then return v end
     end
   end
   return nil
 end
 
--- Insert a throwaway generator past the end of the timeline to learn which
--- video track Resolve's destination selector currently points at, then remove
--- it. There is no scripting API to read or set the destination track.
-local function probeDestinationTrack(timeline)
-  local tlStart = timeline:GetStartFrame()
-  local tlEnd   = timeline:GetEndFrame()
-  local at = (tlEnd - tlStart) + 48
-  timeline:SetMarkInOut(at, at + 23, "video")
-  local item = timeline:InsertFusionCompositionIntoTimeline()
-  timeline:ClearMarkInOut("all")
-  if not item then return nil, "Resolve refused a test insert. Make sure the Edit page is open, a timeline is loaded, and no video track is locked." end
-  local v = trackOfItem(timeline, item)
-  timeline:DeleteClips({ item }, false)
-  if not v then return nil, "Could not determine the destination video track." end
-  return v
+local function deleteItemVerified(timeline, item)
+  -- Capture the identity before deletion: Resolve may invalidate the handle.
+  local id = itemId(item)
+  if timeline:DeleteClips({ item }, false) ~= true then
+    return false, "Resolve refused to remove the temporary/failed Fusion clip."
+  end
+  for v = 1, timeline:GetTrackCount("video") do
+    for _, it in ipairs(timeline:GetItemListInTrack("video", v) or {}) do
+      if itemId(it) == id then
+        return false, "Resolve reported deletion but the temporary/failed Fusion clip is still present."
+      end
+    end
+  end
+  return true
 end
 
 -- InsertFusionCompositionIntoTimeline performs a RIPPLE INSERT: it pushes
@@ -969,20 +1009,46 @@ local TRACK_KINDS = { "video", "audio", "subtitle" }
 -- run would otherwise wipe whatever the editor had marked -- including the very
 -- marks that told it what to typeset. Snapshot, then put them back.
 local function snapshotMarks(timeline)
-  if not timeline.GetMarkInOut then return nil end
-  local ok, m = pcall(function() return timeline:GetMarkInOut() end)
-  return ok and m or nil
+  local m = timeline:GetMarkInOut()
+  if type(m) ~= "table" then error("Cannot read timeline In/Out points; nothing was changed.") end
+  local snap = {}
+  for _, kind in ipairs({ "video", "audio" }) do
+    if m[kind] then
+      if (m[kind]["in"] ~= nil) ~= (m[kind].out ~= nil) then
+        error("Complete or clear the " .. kind .. " In/Out points first. Resolve cannot reliably restore a single mark.")
+      end
+      snap[kind] = { ["in"] = m[kind]["in"], out = m[kind].out }
+    end
+  end
+  return snap
 end
 
 local function restoreMarks(timeline, snap)
-  timeline:ClearMarkInOut("all")
-  if not snap then return end
+  local errors = {}
+  local function attempt(fn, message)
+    local ok, value = pcall(fn)
+    if not ok or value ~= true then errors[#errors + 1] = message end
+  end
+  attempt(function() return timeline:ClearMarkInOut("all") end, "Could not clear temporary In/Out points.")
   for _, kind in ipairs({ "video", "audio" }) do
-    local v = snap[kind]
-    if v and v["in"] and v.out then
-      pcall(function() timeline:SetMarkInOut(v["in"], v.out, kind) end)
+    local v = snap and snap[kind]
+    if v and (v["in"] ~= nil or v.out ~= nil) then
+      attempt(function() return timeline:SetMarkInOut(v["in"], v.out, kind) end,
+        "Could not restore " .. kind .. " In/Out points.")
     end
   end
+  local ok, current = pcall(function() return timeline:GetMarkInOut() end)
+  if not ok or type(current) ~= "table" then
+    errors[#errors + 1] = "Could not verify restored In/Out points."
+  else
+    for _, kind in ipairs({ "video", "audio" }) do
+      local wanted, actual = (snap and snap[kind]) or {}, current[kind] or {}
+      if wanted["in"] ~= actual["in"] or wanted.out ~= actual.out then
+        errors[#errors + 1] = "Restored " .. kind .. " In/Out points do not match the original marks."
+      end
+    end
+  end
+  return errors
 end
 
 local function snapshotLocks(timeline)
@@ -990,27 +1056,118 @@ local function snapshotLocks(timeline)
   for _, kind in ipairs(TRACK_KINDS) do
     snap[kind] = {}
     for i = 1, timeline:GetTrackCount(kind) do
-      snap[kind][i] = timeline:GetIsTrackLocked(kind, i) and true or false
+      local locked = timeline:GetIsTrackLocked(kind, i)
+      if type(locked) ~= "boolean" then error("Cannot read " .. kind .. " track locks; nothing was changed.") end
+      snap[kind][i] = locked
     end
   end
   return snap
 end
 
 local function restoreLocks(timeline, snap)
+  local errors = {}
   for _, kind in ipairs(TRACK_KINDS) do
     for i, wasLocked in ipairs(snap[kind] or {}) do
-      timeline:SetTrackLock(kind, i, wasLocked)
+      local ok, value = pcall(function()
+        if timeline:SetTrackLock(kind, i, wasLocked) ~= true then return false end
+        return timeline:GetIsTrackLocked(kind, i) == wasLocked
+      end)
+      if not ok or value ~= true then
+        errors[#errors + 1] = "Could not restore " .. kind .. " track " .. i .. " lock."
+      end
     end
   end
+  return errors
 end
 
 local function lockAllExcept(timeline, destVideoTrack)
   for _, kind in ipairs(TRACK_KINDS) do
     for i = 1, timeline:GetTrackCount(kind) do
       local isDest = (kind == "video" and i == destVideoTrack)
-      timeline:SetTrackLock(kind, i, not isDest)
+      if timeline:SetTrackLock(kind, i, not isDest) ~= true
+          or timeline:GetIsTrackLocked(kind, i) ~= not isDest then
+        error("Could not protect " .. kind .. " track " .. i .. "; generation stopped.")
+      end
     end
   end
+end
+
+local function protectSourceTracks(timeline)
+  -- Protect EVERY existing clip before the destination is even known. A probe
+  -- that ignores its marks must never split/ripple an occupied video track.
+  -- This requires a completely empty destination, not a new timeline.
+  for _, kind in ipairs(TRACK_KINDS) do
+    for i = 1, timeline:GetTrackCount(kind) do
+      local protect = kind ~= "video"
+      if kind == "video" then
+        local items = timeline:GetItemListInTrack(kind, i)
+        if type(items) ~= "table" then error("Cannot inspect video track " .. i .. " before the destination probe.") end
+        protect = #items > 0
+      end
+      if protect then
+        if timeline:SetTrackLock(kind, i, true) ~= true
+            or timeline:GetIsTrackLocked(kind, i) ~= true then
+          error("Could not protect " .. kind .. " track " .. i .. " before the destination probe.")
+        end
+      end
+    end
+  end
+end
+
+-- Mark coordinates are relative, item coordinates absolute. Verify the marks
+-- BEFORE insertion, then verify all three item measurements afterwards.
+local function setVideoRangeVerified(timeline, startF, stopF)
+  local origin = timeline:GetStartFrame()
+  local a, b = startF - origin, stopF - origin - 1
+  if not validFrame(a) or not validFrame(b) or b < a then
+    error("Refusing an invalid Fusion clip range.")
+  end
+  if timeline:ClearMarkInOut("all") ~= true
+      or timeline:SetMarkInOut(a, b, "video") ~= true then
+    error("Resolve refused the requested In/Out range; no clip was inserted.")
+  end
+  local m = timeline:GetMarkInOut()
+  local v = m and m.video
+  if not v or v["in"] ~= a or v.out ~= b then
+    error("Resolve did not retain the requested In/Out range; no clip was inserted.")
+  end
+end
+
+local function verifyItemRange(item, startF, stopF)
+  return item:GetStart() == startF and item:GetEnd() == stopF
+      and item:GetDuration() == stopF - startF
+end
+
+-- The caller owns `pending`, so even a thrown API error leaves cleanup enough
+-- information to remove the exact item. No other clip is ever deleted.
+local function insertVerified(timeline, startF, stopF, state)
+  setVideoRangeVerified(timeline, startF, stopF)
+  local item = timeline:InsertFusionCompositionIntoTimeline()
+  if not item then
+    error("Resolve refused the Fusion insert. Select an unlocked, completely empty destination video track. "
+      .. "Clear previous typography yourself or use Add Empty Video Track and select it in Resolve; no new timeline is needed.")
+  end
+  state.pending = item
+  if timeline:ClearMarkInOut("all") ~= true then error("Could not clear temporary In/Out points.") end
+  if not verifyItemRange(item, startF, stopF) then
+    error(string.format("Resolve inserted the wrong clip range (requested %d-%d; received %s-%s, duration %s).",
+      startF, stopF - 1, tostring(item:GetStart()), tostring(item:GetEnd()), tostring(item:GetDuration())))
+  end
+  return item
+end
+
+-- Resolve exposes no destination-selector getter. Keep this probe short,
+-- verify its exact identity and deletion, and include it in protected cleanup.
+local function probeDestinationTrack(timeline, state)
+  local at = timeline:GetEndFrame() + 48
+  if not validFrame(at) or not validFrame(at + 24) then error("Timeline end is invalid; cannot safely detect the destination track.") end
+  local item = insertVerified(timeline, at, at + 24, state)
+  local v = trackOfItem(timeline, item)
+  local removed, err = deleteItemVerified(timeline, item)
+  if not removed then error(err) end
+  state.pending = nil
+  if not v then error("Could not determine the destination video track.") end
+  return v
 end
 
 -- ImportFusionComp intermittently no-ops when called immediately after the
@@ -1023,18 +1180,53 @@ end
 -- Checking merely that a TT_Base node exists is not enough: if the clip already
 -- holds a comp from an earlier run, that check passes on the STALE comp and the
 -- failed import goes unnoticed. (Found exactly that way while testing v0.4.0.)
-local function importCompVerified(item, path, expectText, attempts)
-  local want = tostring(expectText or ""):sub(1, 40)
+local function connectedFrom(tool, inputIndex, name)
+  local input = tool and tool:FindMainInput(inputIndex)
+  local output = input and input:GetConnectedOutput()
+  local source = output and output:GetTool()
+  return source and source.Name == name
+end
+
+local function compIsComplete(comp, expectText, cfg)
+  if not comp then return false end
+  local base, hi = comp:FindTool("TT_Base"), comp:FindTool("TT_Hi")
+  if not base or not hi or tostring(base:GetInput("StyledText")) ~= expectText
+      or tostring(hi:GetInput("StyledText")) ~= expectText then return false end
+  if cfg and (base:GetInput("GlobalIn") ~= 0
+      or base:GetInput("GlobalOut") ~= cfg.durFrames - 1) then return false end
+  local merge = comp:FindTool("TT_Merge")
+  if not connectedFrom(merge, 1, "TT_Base") or not connectedFrom(merge, 2, "TT_Hi") then return false end
+  local source = "TT_Merge"
+  if cfg and cfg.attribution and cfg.attribution ~= "" then
+    local attr = comp:FindTool("TT_Attr")
+    local attrMerge = comp:FindTool("TT_AttrMerge")
+    if not attr or tostring(attr:GetInput("StyledText")) ~= cfg.attribution
+        or not connectedFrom(attrMerge, 1, source)
+        or not connectedFrom(attrMerge, 2, "TT_Attr") then return false end
+    source = "TT_AttrMerge"
+  end
+  if cfg and cfg.bgR then
+    local bg = comp:FindTool("TT_BGMerge")
+    if not connectedFrom(bg, 1, "TT_BG") or not connectedFrom(bg, 2, source) then return false end
+    source = "TT_BGMerge"
+  end
+  return connectedFrom(comp:FindTool("MediaOut1"), 1, source)
+end
+
+local function importCompVerified(item, path, expectText, attempts, cfg)
+  local want = tostring(expectText or "")
   for attempt = 1, (attempts or 4) do
     item:ImportFusionComp(path)
-    local comp = item:GetFusionCompByIndex(1)
-    if comp then
-      local base = comp:FindTool("TT_Base")
-      if base then
-        local got = base:GetInput("StyledText")
-        if want == "" or (got and tostring(got):sub(1, 40) == want) then
-          return true, attempt
-        end
+    -- Some Resolve versions append a composition, others replace in place.
+    -- Find and ACTIVATE the complete import instead of assuming index 1.
+    local names = item:GetFusionCompNameList() or {}
+    for i = #names, 1, -1 do
+      local comp = item:GetFusionCompByName(names[i])
+      local ok, complete = pcall(compIsComplete, comp, want, cfg)
+      if ok and complete then
+        local active = item:LoadFusionCompByName(names[i])
+        local loaded, verified = pcall(compIsComplete, active, want, cfg)
+        if loaded and verified then return true, attempt end
       end
     end
     sleep(0.25 * attempt)
@@ -1044,14 +1236,7 @@ end
 
 local function trackIsClearForRanges(timeline, trackIndex, ranges)
   local items = timeline:GetItemListInTrack("video", trackIndex) or {}
-  for _, it in ipairs(items) do
-    local a, b = it:GetStart(), it:GetEnd()
-    for _, r in ipairs(ranges) do
-      if a < r.stop and b > r.start then
-        return false, it
-      end
-    end
-  end
+  if #items > 0 then return false, items[1] end
   return true
 end
 
@@ -1066,15 +1251,19 @@ local function generate(opts, log)
   local timeline = project:GetCurrentTimeline()
   if not timeline then return false, "No timeline is open." end
 
-  resolve:OpenPage("edit")
+  if resolve:OpenPage("edit") ~= true then return false, "Could not open Resolve's Edit page." end
 
-  local fps = tonumber(timeline:GetSetting("timelineFrameRate")) or 24.0
+  local fps = tonumber(timeline:GetSetting("timelineFrameRate"))
+  if not fps or fps ~= fps or fps <= 0 or fps > 240 then
+    return false, "Cannot read a valid timeline frame rate; nothing was changed."
+  end
   local frameW = tonumber(project:GetSetting("timelineResolutionWidth")) or 1920
   local frameH = tonumber(project:GetSetting("timelineResolutionHeight")) or 1080
   local tlStart = timeline:GetStartFrame()
 
   ------------------------------------------------------------------ read
-  local subs = readSubtitleTrack(timeline, opts.subtitleTrack)
+  local subs, subtitleError = readSubtitleTrack(timeline, opts.subtitleTrack)
+  if not subs then return false, subtitleError end
   if #subs == 0 then
     return false, "Subtitle track " .. opts.subtitleTrack .. " has no subtitle items."
   end
@@ -1082,7 +1271,8 @@ local function generate(opts, log)
 
   ------------------------------------------------------------------ range
   -- Snapshot the marks BEFORE anything reads or writes them.
-  local markSnapshot = snapshotMarks(timeline)
+  local marksOK, markSnapshot = pcall(snapshotMarks, timeline)
+  if not marksOK then return false, tostring(markSnapshot) end
   local rStart, rStop, rLabel
   if opts.range == RANGE_INOUT then
     rStart, rStop = markRange(markSnapshot, tlStart)
@@ -1111,6 +1301,9 @@ local function generate(opts, log)
       return false, "No subtitle items fall inside that range. Nothing was written."
     end
   end
+
+  local valid, timingError = validateSubtitleRanges(subs, tlStart, fps, opts.maxSeconds)
+  if not valid then return false, timingError end
 
   ------------------------------------------------------------------ group
   local groups = groupSentences(subs, {
@@ -1146,32 +1339,34 @@ local function generate(opts, log)
     end
   end
 
-  local destTrack, perr = probeDestinationTrack(timeline)
-  if not destTrack then return false, perr end
+  local tmpFiles, state = {}, {}
+  local made, destTrack = 0, nil
+  local locksOK, lockSnapshot = pcall(snapshotLocks, timeline)
+  if not locksOK then return false, tostring(lockSnapshot) end
+  local runTag = tostring(os.time()) .. "_" .. tostring({}):gsub("[^%w]", "")
+
+  -- EVERY mutation, including the destination probe and track locking, belongs
+  -- to this protected block. Cleanup below runs on every return/error path.
+  local runOK, runErr = pcall(function()
+  protectSourceTracks(timeline)
+  destTrack = probeDestinationTrack(timeline, state)
   log("Destination video track detected: V" .. destTrack)
 
   local clear, blocker = trackIsClearForRanges(timeline, destTrack, ranges)
   if not clear then
-    return false, string.format(
-      "V%d already has a clip (\"%s\") inside the range TypeTrack would write to, "
-      .. "and Resolve's generator insert would damage it.\n\n"
+    error(string.format(
+      "V%d contains a clip (\"%s\"). TypeTrack requires a completely empty destination "
+      .. "so Resolve's ripple insert cannot move or split existing clips.\n\n"
       .. "Click \"Add Empty Video Track\" below, then in the Edit page timeline "
       .. "header click the destination selector so it points at that new empty "
       .. "track, then press Generate again.",
-      destTrack, tostring(blocker:GetName()))
+      destTrack, tostring(blocker:GetName())))
   end
 
   ------------------------------------------------------------------ build
   local preset = PRESETS[opts.preset] or PRESETS["Editorial"]
   local hi     = COLORS[opts.color] or COLORS["Red"]
-  local tmpFiles = {}
-
-  local made, failed = 0, 0
-
-  -- Everything from here until restoreLocks must be able to fail safely.
-  local lockSnapshot = snapshotLocks(timeline)
   lockAllExcept(timeline, destTrack)
-  local runOK, runErr = pcall(function()
 
   for gi, g in ipairs(groups) do
     local words = estimateWordTimes(g)
@@ -1194,7 +1389,6 @@ local function generate(opts, log)
     end
 
     local durFrames = g.stop - g.start
-    if durFrames < 2 then durFrames = 2 end
 
     local cfg = {
       durFrames   = durFrames,
@@ -1250,38 +1444,25 @@ local function generate(opts, log)
     local settingText = buildComp(displayText, wordsForKeys, g.start, cfg)
 
     -- unique path per clip, so nothing can be served from a stale read
-    local tmp = pathJoin(tempDir(), string.format("typetrack_%03d.setting", gi))
+    local tmp = pathJoin(tempDir(), string.format("typetrack_%s_%03d.setting", runTag, gi))
     tmpFiles[#tmpFiles + 1] = tmp
     local fh = io.open(tmp, "w")
     if not fh then error("Cannot write temp file: " .. tmp) end
     fh:write(settingText)
     fh:close()
 
-    -- three-point edit: mark in/out defines the generator's exact duration.
-    -- (Verified: SetMarkInOut takes frames RELATIVE to timeline start, and the
-    --  inserted generator fills exactly that range.)
-    local relIn  = g.start - tlStart
-    local relOut = g.stop  - tlStart - 1
-    timeline:SetMarkInOut(relIn, relOut, "video")
-    local item = timeline:InsertFusionCompositionIntoTimeline()
-    timeline:ClearMarkInOut("all")
-
-    if item then
-      local ok, attempt = importCompVerified(item, tmp, displayText, 4)
-      item:SetName("TT " .. displayText:sub(1, 40))
-      item:SetClipColor("Orange")
-      if ok then
-        made = made + 1
-        if attempt > 1 then
-          log(string.format("  [%d/%d] imported on attempt %d", gi, #groups, attempt))
-        end
-      else
-        failed = failed + 1
-        log(string.format("  [%d/%d] comp import FAILED after 4 attempts", gi, #groups))
-      end
-    else
-      failed = failed + 1
-      log(string.format("  [%d/%d] insert FAILED at frame %d", gi, #groups, g.start))
+    local item = insertVerified(timeline, g.start, g.stop, state)
+    local ok, attempt = importCompVerified(item, tmp, displayText, 4, cfg)
+    if not ok then error("Fusion typography import failed verification after four attempts; stopped this run.") end
+    if not verifyItemRange(item, g.start, g.stop) then
+      error("Fusion import changed the clip range; stopped this run.")
+    end
+    item:SetName("TT " .. displayText:sub(1, 40))
+    item:SetClipColor("Orange")
+    made = made + 1
+    state.pending = nil
+    if attempt > 1 then
+      log(string.format("  [%d/%d] imported on attempt %d", gi, #groups, attempt))
     end
 
     if gi % 5 == 0 or gi == #groups then
@@ -1290,25 +1471,40 @@ local function generate(opts, log)
   end
 
   end)   -- pcall
-  restoreLocks(timeline, lockSnapshot)
-  restoreMarks(timeline, markSnapshot)
-  for _, f in ipairs(tmpFiles) do os.remove(f) end
+  local cleanupErrors = {}
+  if state.pending then
+    local ok, removed, err = pcall(deleteItemVerified, timeline, state.pending)
+    if not ok or not removed then
+      cleanupErrors[#cleanupErrors + 1] = (ok and err or tostring(removed))
+        .. " Inspect the destination track and timeline end for the leftover blank clip."
+    end
+  end
+  -- Keep restoration independent: one failed cleanup operation must not prevent
+  -- the remaining locks/marks from being restored.
+  local function cleanup(fn, label)
+    local ok, errors = pcall(fn)
+    if not ok then cleanupErrors[#cleanupErrors + 1] = label .. ": " .. tostring(errors)
+    else for _, e in ipairs(errors or {}) do cleanupErrors[#cleanupErrors + 1] = e end end
+  end
+  cleanup(function() return restoreLocks(timeline, lockSnapshot) end, "Track lock restoration failed")
+  cleanup(function() return restoreMarks(timeline, markSnapshot) end, "In/Out restoration failed")
+  for _, f in ipairs(tmpFiles) do pcall(os.remove, f) end
 
   -- The source subtitles would otherwise burn in on top of the typography.
-  if opts.hideSubs and made > 0 then
+  if runOK and #cleanupErrors == 0 and opts.hideSubs and made > 0 then
     if timeline:SetTrackEnable("subtitle", opts.subtitleTrack, false) then
       log(string.format("Hid subtitle track %d (re-enable it from the track header).",
                         opts.subtitleTrack))
     end
   end
 
-  if not runOK then
+  if not runOK or #cleanupErrors > 0 then
     return false, string.format(
-      "Stopped after %d clips: %s\nTrack locks have been restored.",
-      made, tostring(runErr))
+      "Stopped. %d verified typography clip(s) remain. %s%s",
+      made, not runOK and tostring(runErr) or "Generation finished, but cleanup needs attention.",
+      #cleanupErrors > 0 and ("\nCLEANUP NEEDS ATTENTION:\n" .. table.concat(cleanupErrors, "\n")) or "\nTemporary/failed clips removed; original track locks and In/Out points restored.")
   end
-  return true, string.format("Done. %d typography clips created on V%d%s.",
-    made, destTrack, (failed > 0) and (", " .. failed .. " failed") or "")
+  return true, string.format("Done. %d verified typography clips created on V%d.", made, destTrack)
 end
 
 --------------------------------------------------------------------------------
@@ -1329,12 +1525,14 @@ local function main()
   end
 
   local subCount = timeline:GetTrackCount("subtitle") or 0
-  local subNames = {}
+  local subNames, subTrackNames = {}, {}
   for i = 1, subCount do
-    subNames[#subNames + 1] = string.format("%d: %s", i,
-      timeline:GetTrackName("subtitle", i) or ("Subtitle " .. i))
+    local name = timeline:GetTrackName("subtitle", i) or ("Subtitle " .. i)
+    subTrackNames[i] = name
+    subNames[#subNames + 1] = string.format("%d: %s", i, name)
   end
   if #subNames == 0 then subNames[1] = "(no subtitle tracks)" end
+  local sourceTimelineId = timeline:GetUniqueId()
 
   local ui   = fu.UIManager
   local disp = bmd.UIDispatcher(ui)
@@ -1349,8 +1547,9 @@ local function main()
                 Alignment = { AlignHCenter = true },
                 StyleSheet = "font-size: 15px; font-weight: bold;" },
 
-      ui:HGroup{ Weight = 0, ui:Label{ Text = "Source Subtitle Track", Weight = 0.5 },
-        ui:ComboBox{ ID = "SubTrack", Weight = 0.5 } },
+      ui:HGroup{ Weight = 0, ui:Label{ Text = "Source Subtitle Track", Weight = 0.4 },
+        ui:ComboBox{ ID = "SubTrack", Weight = 0.45 },
+        ui:Button{ ID = "RefreshSubs", Text = "Refresh", Weight = 0.15 } },
 
       ui:HGroup{ Weight = 0, ui:Label{ Text = "Range", Weight = 0.5 },
         ui:ComboBox{ ID = "Range", Weight = 0.5 } },
@@ -1426,6 +1625,44 @@ local function main()
     pcall(function() disp:StepLoop(0) end)
   end
 
+  -- Refresh against the CURRENT timeline, even when this window has stayed
+  -- open while the editor deletes/recreates subtitles or switches timelines.
+  -- Style and grouping controls are deliberately left alone.
+  local function refreshSubtitleTracks()
+    local manager = resolve:GetProjectManager()
+    local currentProject = manager and manager:GetCurrentProject()
+    local tl = currentProject and currentProject:GetCurrentTimeline()
+    if not tl then return nil, "Open a project and timeline first." end
+    local id = tl:GetUniqueId()
+    local count = tl:GetTrackCount("subtitle") or 0
+    local names, labels = {}, {}
+    for i = 1, count do
+      names[i] = tl:GetTrackName("subtitle", i) or ("Subtitle " .. i)
+      labels[i] = string.format("%d: %s", i, names[i])
+    end
+    local changed = id ~= sourceTimelineId or #names ~= #subTrackNames
+    for i, name in ipairs(names) do if name ~= subTrackNames[i] then changed = true end end
+    if changed then
+      local selected = 0
+      local oldName = id == sourceTimelineId and subTrackNames[itm.SubTrack.CurrentIndex + 1]
+      if oldName then
+        local found, matches = nil, 0
+        for i, name in ipairs(names) do
+          if name == oldName then found, matches = i, matches + 1 end
+        end
+        if matches == 1 then selected = found - 1 end
+      end
+      itm.SubTrack:Clear()
+      if count == 0 then itm.SubTrack:AddItem("(no subtitle tracks)")
+      else for _, label in ipairs(labels) do itm.SubTrack:AddItem(label) end end
+      itm.SubTrack.CurrentIndex = selected
+      subTrackNames, sourceTimelineId = names, id
+      log("Subtitle track list refreshed for the current timeline.")
+    end
+    if count == 0 then return nil, "This timeline has no subtitle tracks." end
+    return tl, nil, changed and count > 1
+  end
+
   local function collect()
     return {
       subtitleTrack = itm.SubTrack.CurrentIndex + 1,
@@ -1451,6 +1688,11 @@ local function main()
 
   function win.On.TypeTrackWin.Close(ev) disp:ExitLoop() end
 
+  function win.On.RefreshSubs.Clicked(ev)
+    local _, err = refreshSubtitleTracks()
+    if err then log(err) end
+  end
+
   -- A mouse wheel over a SpinBox silently changes it, and a low limit chops
   -- quotes in half. One click puts all four back.
   function win.On.ResetLimits.Clicked(ev)
@@ -1462,22 +1704,30 @@ local function main()
   end
 
   function win.On.AddTrack.Clicked(ev)
-    local tl = resolve:GetProjectManager():GetCurrentProject():GetCurrentTimeline()
-    tl:AddTrack("video")
+    local manager = resolve:GetProjectManager()
+    local currentProject = manager and manager:GetCurrentProject()
+    local tl = currentProject and currentProject:GetCurrentTimeline()
+    if not tl then log("Open a project and timeline first.") return end
+    if tl:AddTrack("video") ~= true then log("Resolve could not add the video track.") return end
     log("Added video track V" .. tl:GetTrackCount("video")
         .. ". Now click that track's destination selector in the Edit page timeline header.")
   end
 
   function win.On.Preview.Clicked(ev)
     itm.Log.PlainText = ""
+    local tl, err, needsSelection = refreshSubtitleTracks()
+    if not tl then log(err) return end
+    if needsSelection then log("Check the refreshed source track selection, then press Preview again.") return end
     local o = collect()
-    local tl = resolve:GetProjectManager():GetCurrentProject():GetCurrentTimeline()
     local fps = tonumber(tl:GetSetting("timelineFrameRate")) or 24.0
-    local subs = readSubtitleTrack(tl, o.subtitleTrack)
+    local subs, subtitleError = readSubtitleTrack(tl, o.subtitleTrack)
+    if not subs then log(subtitleError) return end
     if #subs == 0 then log("No subtitle items on that track.") return end
     local rStart, rStop, rLabel
     if o.range == RANGE_INOUT then
-      rStart, rStop = markRange(snapshotMarks(tl), tl:GetStartFrame())
+      local ok, marks = pcall(snapshotMarks, tl)
+      if not ok then log(tostring(marks)) return end
+      rStart, rStop = markRange(marks, tl:GetStartFrame())
       if not rStart then
         log("No In/Out points are set. Mark the section with I and O, then preview again.")
         return
@@ -1499,6 +1749,8 @@ local function main()
                         rLabel, rStart, rStop - 1, #subs))
       if #subs == 0 then log("Nothing falls inside that range.") return end
     end
+    local valid, timingError = validateSubtitleRanges(subs, tl:GetStartFrame(), fps, o.maxSeconds)
+    if not valid then log(timingError) return end
     local gs = groupSentences(subs, { maxWords = o.maxWords, maxChars = o.maxChars,
       maxSeconds = o.maxSeconds, gapSeconds = o.gapSeconds, fps = fps })
     log(string.format("%d subtitle items -> %d events\n", #subs, #gs))
@@ -1514,16 +1766,19 @@ local function main()
 
   function win.On.Go.Clicked(ev)
     itm.Log.PlainText = ""
-    itm.Go.Enabled = false
+    local tl, err, needsSelection = refreshSubtitleTracks()
+    if not tl then log(err) return end
+    if needsSelection then log("Check the refreshed source track selection, then press Generate again.") return end
+    for _, id in ipairs({ "Go", "Preview", "AddTrack", "RefreshSubs" }) do itm[id].Enabled = false end
     local ok, success, msg = pcall(generate, collect(), log)
     if not ok then
       log("ERROR: " .. tostring(success))
     elseif not success then
-      log("\nSTOPPED -- nothing was written to the timeline.\n" .. tostring(msg))
+      log("\nSTOPPED\n" .. tostring(msg))
     else
       log("\n" .. tostring(msg))
     end
-    itm.Go.Enabled = true
+    for _, id in ipairs({ "Go", "Preview", "AddTrack", "RefreshSubs" }) do itm[id].Enabled = true end
   end
 
   win:Show()
@@ -1532,3 +1787,4 @@ local function main()
 end
 
 main()
+

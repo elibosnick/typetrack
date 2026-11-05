@@ -23,10 +23,11 @@ Drop it in Resolve's Scripts folder and it appears under
 
 Free and MIT-licensed. Works offline, forever.
 
-Status: **v0.9.0.** The generation mechanism, the non-destructive guards and the
-type metrics are all verified against DaVinci Resolve Studio 21.0.4 on macOS by
-rendering frames and measuring pixels. See `RESEARCH.md` for what was measured and
-how, and `CHANGELOG.md` for the bugs each release fixed.
+Status: **v0.9.1.** This release repairs timeline validation and failure cleanup
+for repeated generation. Earlier typography measurements were made in Resolve
+Studio 21.0.4 on macOS; marked inserts and Fusion imports were also checked in
+21.1.1.10. See `TESTING.md` for validation coverage and remaining manual checks,
+`RESEARCH.md` for the measurements, and `CHANGELOG.md` for the repair notes.
 
 ---
 
@@ -71,14 +72,14 @@ an editor rather than a programmer.
    then **GENERATE TYPOGRAPHY**.
 
 Generated clips are named `TT <first words>` and coloured **Orange** in the timeline
-so you can find, select, or delete them in one pass. Your subtitle track is never
-modified.
+so you can find, select, or delete them in one pass. Subtitle text and timing are
+not edited; **Hide source subtitles** can disable the source track after success.
 
 ### Controls
 
 | Control | What it does |
 |---|---|
-| Source Subtitle Track | Which subtitle track to read |
+| Source Subtitle Track / Refresh | Which subtitle track to read. Refresh updates the list; Preview and Generate also check it automatically |
 | Range | `Whole timeline`, `Between In/Out points` (mark the passage with I and O), or `Current clip under playhead`. Subtitle fragments that *overlap* the range are kept, so a sentence straddling the In point is not chopped. Your In/Out points survive the run |
 | Style Preset | `Editorial` (big, centred), `Condensed` (tighter leading), `Lower Third` |
 | Font | Times New Roman, Georgia, Didot, Helvetica Neue, Open Sans, Impact — each with its own measured metrics so Auto Fit stays accurate |
@@ -88,7 +89,7 @@ modified.
 | Highlight Colour | Red, Yellow, Cyan, Green, Magenta |
 | Maximum Words | Safety valve for run-on speech (default 32). If one of these splits a sentence, TypeTrack says which one and what it is set to |
 | Maximum Characters | Safety valve (default 220) |
-| Maximum Duration | Safety valve (default 15s) |
+| Maximum Duration | Grouping limit (default 15s). A single longer subtitle is rejected; split it or raise the setting, up to 60s |
 | Break on Pause | Silence longer than this starts a new sentence (default 0.7s) |
 | Auto Fit | Choose the largest type size that still fits the safe box |
 | Uppercase | Uppercase everything |
@@ -158,21 +159,31 @@ pushes everything downstream of the insert point, on every unlocked track, inclu
 your audio and your subtitles. Left unguarded it walks the entire edit out of sync.
 There is no scripting API to read or set the destination track.
 
-So TypeTrack locks every track except its destination for the duration of generation
-(locked tracks are not rippled) and restores the locks exactly as it found them,
-including if something fails partway. Verified: audio and subtitle positions are
-byte-identical before and after a generate.
+TypeTrack locks every track except its destination for generation, checks that the
+locks took effect, and restores the prior lock state and In/Out points on exit.
+If Resolve refuses a restoration or deletion, the status message says so.
 
 It also pre-flights every run:
 
-1. Inserts a throwaway generator past the end of the timeline to learn which track is
-   the destination, then deletes it.
-2. Checks that track for any clip overlapping any range it is about to write to.
-3. If anything is in the way it **stops before writing a single clip** and tells you
-   what to do.
+1. Validates subtitle timing before writing.
+2. Protects occupied video tracks, audio and subtitles before inserting a temporary
+   generator to find the destination. The destination must be completely empty.
+3. Checks that temporary clip's position and length, verifies its removal, and
+   confirms the destination is still empty before generating typography.
+4. Checks every output clip's position, duration, text and MediaOut connection.
 
-If generation fails partway, everything already written stays valid and is marked
-Orange; nothing else is touched.
+On failure, generation stops and attempts to remove the failed output. The result
+reports how many completed clips remain and whether cleanup succeeded. An error
+never means “nothing was written” unless that has actually been established.
+
+You can keep the TypeTrack window open while working through shots. Before redoing
+the same range, remove the old typography yourself or select a fresh empty video
+track. TypeTrack does not automatically delete earlier finished typography or
+repair leftovers from an older version.
+
+The source-track list refreshes without resetting style settings. If it changes
+and there are multiple subtitle tracks, check the selected source and press
+Preview or Generate again.
 
 ---
 
@@ -201,8 +212,10 @@ Orange; nothing else is touched.
   model is calibrated for Latin text.
 * `Uppercase` uses byte-wise `string.upper`, which does not uppercase accented
   characters (Fusion runs Lua 5.1).
-* Tested on Resolve **Studio 21.0.4, macOS**. The Windows and Linux paths follow
-  Blackmagic's documented locations but have not been run yet.
+* The destination must be completely empty at the start of a run. This protects
+  existing clips even if Resolve inserts the temporary probe at the wrong point.
+* Validation has been run on **macOS**, including Resolve Studio **21.1.1.10** API
+  checks. See `TESTING.md` for the exact scope. Windows and Linux have not been run.
 
 ---
 
@@ -223,12 +236,18 @@ timing, auto-fit, and `.setting` generation — is tested offline:
 ```bash
 lua5.1 tests/run_tests.lua TypeTrack.lua
 # 386 passed, 0 failed
+lua5.1 tests/timeline_regressions.lua TypeTrack.lua
 ```
 
 The harness loads `TypeTrack.lua` with the trailing `main()` call stripped and
 appends assertions into the same chunk, so it exercises the shipping code rather
 than a copy. Among other things it asserts that every generated `.setting`
 document parses as a valid Lua table, which is exactly what Fusion's parser does.
+
+The timeline regression suite models ripple insertion and injects failures in
+mark-setting, clip insertion, Fusion import and cleanup. It verifies the resulting
+timeline state as well as error reporting. See `TESTING.md` for live coverage and
+the repeat-generation acceptance procedure.
 
 ---
 
@@ -239,3 +258,4 @@ MIT — see `LICENSE`.
 Original implementation. No third-party plugin code, no Snap Captions source, no
 proprietary dependencies. Built against Blackmagic's publicly documented scripting
 API only.
+

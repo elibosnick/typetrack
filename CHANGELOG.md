@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.9.1 — 2026-11-04
+
+### Fixed: repeated generation could leave blank clips and a stretched timeline
+
+Morgan reported that reusing one timeline with the TypeTrack window left open
+could produce an enormous Fusion clip, no visible typography, and apparently
+invisible content far beyond the edit. Creating a fresh timeline worked around it.
+
+Morgan, you timeline goblin, a 1,756-minute title is not a lower third. It is a
+hostage situation.
+
+The review found several real holes in the old writer:
+
+* The destination-track probe created a blank Fusion clip beyond the timeline's
+  end, then ignored whether deleting it actually worked. A failed delete could
+  leave that clip behind, and the next probe would start beyond the new end.
+* Both probe and output trusted the requested In/Out points without checking
+  whether Resolve accepted them or whether the new clip had the right position
+  and duration.
+* A failed typography import left its empty Fusion clip on the timeline.
+  Verification checked only a text node and the first 40 characters; it did not
+  check the output connection.
+* Early preflight exits could clear the editor's In/Out points without restoring
+  them. Some failures still printed “nothing was written,” which was not true.
+* The destination check protected overlapping clips but missed later clips that
+  a ripple insert could push out of place.
+
+Morgan, you bargain-bin timeline exorcist, “delete all to end” was a useful clue.
+It should not have been part of your job description.
+
+The repair checks mark-setting and inserted clip geometry, verifies the imported
+text and its path to MediaOut, and verifies cleanup of temporary or failed output.
+It stops on a failure and reports any cleanup problem instead of quietly carrying
+on. Mark and lock restoration also covers preflight failures. Occupied video
+tracks, audio and subtitles are protected before the probe; the destination must
+be completely empty. That protects existing clips even if an insert ignores its
+requested position.
+
+Subtitle timing is validated before timeline writes, including individual items
+that previously slipped past the group-duration limit. Source-track choices are
+refreshed for a window that remains open across timeline changes.
+
+If only an In or an Out point is set, generation asks for a complete pair or clear
+marks before proceeding; it cannot reliably restore a single mark. A subtitle
+longer than Maximum Duration must be split or the setting raised (up to 60 seconds).
+
+**What this establishes:** these failure paths were present in TypeTrack 0.9.0.
+They fit the reported symptoms. They do **not** establish the precise cause of
+Morgan's 1,756-minute clip, or prove that Resolve 21.1.1 introduced an API regression.
+Ordinary marked inserts and Fusion imports were checked in Resolve Studio
+21.1.1.10 on macOS and behaved correctly. The final repair also passed 12
+consecutive three-clip generations in one timeline, with source timing, marks,
+locks, and timeline length preserved, plus 660 offline assertions. See
+`TESTING.md` for the exact scope and remaining limitations.
+
+The workflow was reasonable. The missing checks were our bugs. Morgan remains a
+one-man quality-assurance department staffed entirely by a gremlin.
+
 ## 0.9.0
 
 ### Added: Range — typeset only part of the timeline
@@ -428,3 +486,4 @@ an automatic fallback to height-only fitting if the cap cannot be met.
 First working version. Subtitle reader, sentence grouper, word-timing estimator,
 Fusion `.setting` generation with stepped Write On keyframes, destination-track
 pre-flight, and the UI.
+

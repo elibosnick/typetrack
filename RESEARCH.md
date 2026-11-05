@@ -1,6 +1,42 @@
 # TypeTrack — API research findings
 
-Everything below was verified **live** against **DaVinci Resolve Studio 21.0.4.0005 on macOS**,
+## 0.9.1 repair checks — 2026-11-04
+
+In an isolated **Resolve Studio 21.1.1.10 on macOS** project, marked inserts at
+relative ranges `0–23`, `48–71`, and `120–167` produced absolute ranges
+`86400–86424`, `86448–86472`, and `86520–86568` respectively (exclusive ends).
+`SetMarkInOut` returned true and its readback matched the requested marks.
+
+Two imports of the same generated `.setting` left one composition named
+`Composition 1`, with the expected text. The MediaOut input's connected tool was
+`TT_Merge`; that connection was also read successfully from Lua using
+`FindMainInput(1):GetConnectedOutput():GetTool()`.
+
+These checks support the current insertion and verification mechanism. They do
+not reproduce the precise trigger of Morgan's reported 1,756-minute clip.
+The 0.9.0 failure-handling defects and their repairs are documented in
+`CHANGELOG.md`; regression and acceptance coverage is in `TESTING.md`.
+
+## Completed validation — 2026-11-04
+
+- Offline: 386 original assertions and 274 timeline regression assertions passed.
+- Live Resolve Studio 21.1.1.10, macOS: 12 consecutive generate/delete/regenerate
+  cycles using the same loaded generation function and one timeline with real
+  auto-generated subtitles. Each run made three verified clips at exclusive
+  ranges 86400–86453, 86453–86492, and 86492–86534. Timeline end stayed 86543.
+- Audio and subtitle boundaries were unchanged; original video/audio In/Out
+  marks and all track locks were restored. Occupied-destination refusal also
+  preserved the existing clip and settings without a leftover probe.
+- Earlier single-clip runs rendered visible text, advancing highlights, and
+  quote/attribution output; exported frames were inspected visually.
+- The repeated test called the production generation function directly in the
+  same Lua session. Native window refresh interactions, Windows/Linux, and
+  Morgan's original project were not exercised.
+
+## Original 21.0.4 research
+
+The original measurements below were made **live** against
+**DaVinci Resolve Studio 21.0.4.0005 on macOS**,
 by driving a running instance through the external scripting bridge
 (`fusionscript.so` + `DaVinciResolveScript`), building real Fusion comps, rendering
 frames, and measuring the rendered pixels. Where something is an estimate rather
@@ -437,3 +473,4 @@ python3 -c "import DaVinciResolveScript as d; print(d.scriptapp('Resolve'))"
 
 Requires Resolve running with a project **open in the UI** (not the Project Manager),
 and Preferences → System → General → External scripting using: Local.
+

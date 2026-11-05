@@ -1,206 +1,130 @@
-# TypeTrack — acceptance test procedure (v0.5.0)
+# TypeTrack — validation and acceptance checks (v0.9.1)
 
-What is already proven live (Resolve Studio 21.0.4, macOS) is in `RESEARCH.md`:
-the write-on highlight mechanism, its per-word pixel accuracy across a line wrap,
-stepped keyframe round-tripping through `ImportFusionComp`, exact clip durations via
-`SetMarkInOut`, the ripple-insert behaviour and that locking every other track prevents it, and the
-fitted type metrics.
+## Validation scope
 
-What has **not** been run yet is `TypeTrack.lua` itself inside Resolve against a real
-subtitle track — because there is no scripted way to create subtitle items, and the
-one API path that looked promising (`AppendToTimeline` with a Subtitle media pool
-item) hard-crashes Resolve. So the last mile is yours. It should take ten minutes.
+The original typography, highlight, and fitting measurements were made in Resolve
+Studio 21.0.4 on macOS. They are recorded in `RESEARCH.md`.
 
-Work in a **duplicate** timeline for the first pass.
+For 0.9.1, ordinary marked inserts and repeated Fusion imports were checked in an
+isolated Resolve Studio **21.1.1.10** project on macOS. Relative In/Out marks created
+clips at the requested absolute positions with the requested durations. Importing
+again replaced the existing composition; the imported MediaOut connection could
+be inspected from Lua.
 
----
+Offline tests exercise the shipping Lua functions with simulated Resolve
+responses. Those tests can establish that TypeTrack handles a refused deletion,
+wrong clip length, or failed import safely; they do not establish that a particular
+Resolve build produced Morgan's original failure. The precise trigger of the
+reported 1,756-minute clip has not been reproduced.
 
-## 0. Install
+## Completed validation — 2026-11-04
 
-Copy `TypeTrack.lua` to:
+- Offline: 386 original assertions and 274 timeline regression assertions passed.
+- Live Resolve Studio 21.1.1.10, macOS: 12 consecutive generate/delete/regenerate
+  cycles using the same loaded generation function and one timeline with real
+  auto-generated subtitles. Each run made three verified clips at exclusive
+  ranges 86400–86453, 86453–86492, and 86492–86534. Timeline end stayed 86543.
+- Audio and subtitle boundaries were unchanged; original video/audio In/Out
+  marks and all track locks were restored. Occupied-destination refusal also
+  preserved the existing clip and settings without a leftover probe.
+- Earlier single-clip runs rendered visible text, advancing highlights, and
+  quote/attribution output; exported frames were inspected visually.
+- The repeated test called the production generation function directly in the
+  same Lua session. Native window refresh interactions, Windows/Linux, and
+  Morgan's original project were not exercised.
 
-```
-~/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion/Scripts/Utility/
-```
+## Offline checks
 
-Restart Resolve. Confirm **Workspace → Scripts → Utility → TypeTrack** exists.
+Run the pure-logic suite from the repository root:
 
----
-
-## Test 1 — the window opens and finds your subtitles
-
-1. Open a timeline that has a subtitle track.
-2. Run TypeTrack.
-3. **Expect:** a window titled `TypeTrack 0.2.0`; the *Source Subtitle Track* dropdown
-   lists your subtitle tracks by name.
-
-**If it fails:** open **Workspace → Console**, switch to Lua, and re-run — errors
-print there.
-
----
-
-## Test 2 — grouping (no timeline changes at all)
-
-1. Click **Preview Grouping**.
-2. **Expect** something like:
-
-```
-299 subtitle items -> 74 events
-
-  1  [ 95166- 95400   9.8s]  AND THEN WE GET A SCENE OF FUCKING KRISHNA ORDERING PIZZA.
-  2  [ 95500- 95700   8.3s]  ...
+```bash
+lua5.1 tests/run_tests.lua TypeTrack.lua
+lua5.1 tests/timeline_regressions.lua TypeTrack.lua
 ```
 
-**Check:**
-- Sentences reassemble the way you'd cut them.
-- Nothing exceeds your Maximum Words / Duration.
-- Nothing looks absurdly long or is a single stray word.
+The first suite covers grouping, word timing, text fitting, and generated Fusion
+document syntax. The second models timeline insertion and ripple behavior, parses
+the actual generated composition into a simulated node graph, and injects API
+failures. Neither substitutes for the live timeline checks below.
 
-Tune *Maximum Words*, *Maximum Duration* and *Break on Pause* and re-preview until
-the grouping reads right. This is free — nothing is written.
+On a Mac with Resolve in its standard installation location, the included helper
+can use Resolve's LuaJIT library without launching the application:
 
----
-
-## Test 3a — audio and subtitles must NOT move  ← the big one for v0.2.0
-
-Before generating, note where your VO starts and ends, and where the subtitle
-fragments sit.
-
-Generate. Then check them again.
-
-**Expect:** identical. Not shifted, not split. In v0.1.0 the generate pushed
-everything downstream of each clip to the right by the clip's length, which is what
-knocked your audio out of sync. v0.2.0 locks every track except the destination for
-the duration of the run and restores the locks afterwards.
-
-If anything moved, stop and tell me immediately.
-
-## Test 3b — the safety pre-flight actually stops
-
-Deliberately point the destination selector at a track that **has footage on it**, then
-press **GENERATE TYPOGRAPHY**.
-
-**Expect:**
-
-```
-STOPPED -- nothing was written to the timeline.
-V1 already has a clip ("...") inside the range TypeTrack would write to, and
-Resolve's generator insert OVERWRITES.
+```bash
+python3 tests/run_with_luajit.py run_tests.lua
+python3 tests/run_with_luajit.py timeline_regressions.lua
 ```
 
-**Then verify your timeline is untouched.** If the guard does not fire, stop and tell
-me — Resolve's insert genuinely damages clips it lands on.
+## Repeat-generation acceptance test
 
----
+Use a duplicate or disposable timeline with real footage/audio and subtitles.
+Start at a nonzero timeline timecode, such as `01:00:00:00`.
 
-## Test 4 — first real generation
+1. Open TypeTrack and confirm its title shows **0.9.1**. Select an empty destination
+   video track and choose a short subtitle passage.
+2. Note the source clip and subtitle positions, the timeline end, In/Out points,
+   and track locks. Generate typography.
+3. Confirm every output begins and ends with its sentence. Scrub the whole clip:
+   text should be visible, and the highlighted word should advance. Check the
+   Fusion page for the expected Text+ nodes and connected MediaOut.
+4. Confirm source positions, In/Out points, and track locks are unchanged. The
+   timeline should contain no distant temporary generator. If **Hide source
+   subtitles** is checked, the source subtitle track should be disabled.
+5. Leave the TypeTrack window open. Remove only the generated typography, replace
+   the source passage, regenerate its subtitles, and generate again.
+6. Repeat at least ten times. Confirm settings remain selected, each run uses the
+   current subtitle text, and the timeline end does not creep out after cleanup.
+7. With the same window still open, switch to another timeline and verify its
+   source-track choices before generating. Use **Refresh**, or let Preview or
+   Generate refresh automatically. If the changed list has multiple subtitle
+   tracks, verify the selection and click again. Confirm style settings persist.
 
-1. Click **Add Empty Video Track**.
-2. In the Edit page timeline header, **click that new track's destination selector**
-   so the destination indicator points at it.
-3. Press **GENERATE TYPOGRAPHY**.
+A new timeline should not be required for every shot. Previously generated clips
+must still be removed or a different empty destination selected before writing
+into the same range.
 
-**Expect:**
+## Destination-track protection
 
-```
-Read 299 subtitle items at 23.976 fps.
-Grouped into 74 typography events.
-Destination video track detected: V4
-  5/74 built...
-  ...
-Done. 74 typography clips created on V4.
-```
+Try each case in a disposable timeline:
 
-**Check:**
-- Clips appear on the new track, named `TT ...`, coloured Orange.
-- Each clip spans exactly its sentence — start on the first word, end on the last.
-- The original subtitle track is unchanged.
-- Your footage tracks are unchanged.
+* A destination clip overlaps the requested typography range.
+* A destination clip sits later than all requested typography ranges.
+* A destination clip ends before the first requested typography range.
 
----
+All three cases must stop without moving the existing clips: the destination
+must be completely empty at the start of a run. In every case, any temporary
+destination probe must be removed and the original In/Out points and locks restored.
 
-## Test 5 — the look
+## Timing validation
 
-Scrub through a generated clip.
+Check a zero-length or reversed subtitle, overlapping subtitle items, and one
+subtitle that exceeds **Maximum Duration**. Generation must stop before inserting
+anything and explain which timing needs attention. A single long subtitle must
+not bypass the duration setting simply because there is no second fragment.
 
-**Expect:**
-- The **whole sentence** on screen, filling most of the frame, for the clip's full length.
-- Exactly **one word red** at a time, **including its first letter.** In v0.1.0 about
-  half the words rendered as e.g. `B`**`EARS?`** — first letter left white. That was a
-  rounding bug in the keyframe values and is fixed; if you still see it anywhere, note
-  which words.
-- Nothing spilling off the top or bottom of frame. Long sentences will be smaller
-  type — that is arithmetic, not a bug — but the whole block must sit inside frame.
-- The red advancing left→right, wrapping cleanly to the next line.
-- No sentence appearing and disappearing word by word — that would be a bug.
+For a deliberately long but valid caption, split it or raise Maximum Duration
+(up to 60 seconds). Do not use a multi-hour subtitle to test the live insert path;
+that case belongs in the simulated regression suite.
 
-Play it at speed against the audio. The highlight should feel locked to speech,
-drifting at most a beat on long fragments. If it drifts badly, tell me which
-sentences and I will tighten the weighting model.
+## Failure reporting and cleanup
 
----
+In the simulated regression tests, make Resolve reject mark-setting, return the
+wrong clip range, fail an import, refuse a deletion, or fail a lock restoration.
+Check both the result and the resulting timeline state:
 
-## Test 6 — auto fit
+* The first failed operation stops generation.
+* Temporary and failed clips are removed when the API permits deletion.
+* Earlier completed output is retained and counted accurately.
+* Restoration attempts run even when a different cleanup operation fails.
+* A remaining clip or unrestored setting is reported, never described as a clean
+  success or as “nothing was written.”
 
-Find your shortest and longest generated sentences.
+Do not force-close Resolve to test cleanup. A script cannot guarantee recovery
+from application termination.
 
-**Expect:** short sentences get large type, long sentences step down, and nothing
-spills outside roughly the middle 88% × 78% of frame. Editorial caps at 5 lines.
+## What to report
 
-Toggle **Auto Fit** off and regenerate to compare against the preset's fixed maximum.
-
----
-
-## Test 7 — it's editable
-
-Open one generated clip on the **Fusion** page.
-
-**Expect** six nodes: `TT_Base`, `TT_Hi`, `TT_HiWriteOnStart`, `TT_HiWriteOnEnd`,
-`TT_Merge`, `MediaOut1`.
-
-Select `TT_Hi` and open the keyframe editor — you should see stepped keys on Write On
-Start/End, one per word. Change `TT_Base`'s font and confirm it updates. This proves
-the output is a normal, editable Fusion comp and not a black box.
-
----
-
-## Test 8 — non-destructive under failure
-
-With the destination track empty, run **GENERATE TYPOGRAPHY** and press **Esc** or
-close the window partway through.
-
-**Expect:** clips created so far remain valid and Orange; the subtitle track and all
-footage tracks are untouched.
-
----
-
-## What to send back
-
-For anything that fails:
-
-1. Which test.
-2. The exact text from the status box.
-3. Anything printed in **Workspace → Console** (Lua tab).
-4. For look problems, a screenshot or a frame export.
-
-Two specifics I'd particularly like to know:
-
-- **Does the pre-flight track detection get the right track?** It works by inserting a
-  throwaway generator past the end of the timeline and seeing where it lands. On a
-  long timeline with many tracks that is the likeliest thing to misbehave.
-- **How far does word timing drift** on your longest sentences? That tells me whether
-  the weighting model needs work or whether v1.1 should go straight to a Whisper
-  sidecar.
-
----
-
-## Housekeeping on your Mac
-
-The scratch project **`TYPETRACK_SCRATCH`** in your Resolve database is mine — delete
-it whenever. Your `Timeline 2` inside it has been restored to exactly the state you
-left it in: VO intact as one clip, subtitles at their original positions, no
-typography clips.
-
-Resolve crashed once during research — the cause is documented in `RESEARCH.md`
-(calling `AppendToTimeline` with a Subtitle media pool item, which TypeTrack never
-does). There may be a macOS crash-report dialog waiting behind other windows.
+Include the exact TypeTrack status text, Resolve version and OS, source-track and
+range settings, whether the window was already open, and whether the timeline was
+being reused. For bad output, include the actual clip start, end and duration plus
+a screenshot of its Fusion node graph. See `BUGS.md`.
