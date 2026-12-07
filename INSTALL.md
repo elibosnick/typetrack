@@ -57,7 +57,7 @@ If it's there, you're installed.
 ### Updating an existing installation
 
 Close any open TypeTrack window before replacing `TypeTrack.lua`, then reopen it
-from the Scripts menu. Confirm the title says **TypeTrack 0.9.1**. A window left
+from the Scripts menu. Confirm the title says **TypeTrack 0.9.2**. A window left
 open during the file replacement continues to run the old code.
 
 ---

@@ -172,13 +172,20 @@ local function fixture(config)
     kind=kind or 'all'
     if kind=='all' then self.marks.video={['in']=a,out=b}; self.marks.audio={['in']=a,out=b}
     else self.marks[kind]={['in']=a,out=b} end
+    if config.set_returns_false_after_success then return false end
     return true
   end
   function t:ClearMarkInOut(kind)
     local n=count('clear_marks')
+    if config.clear_all_refused and kind=='all' then return false end
+    if config.clear_all_throws and kind=='all' then error('unsupported combined clear') end
+    if config.clear_never_changes then return true end
+    if config.clear_audio_refused and kind=='audio' then return false end
+    if config.clear_partial and kind=='all' then self.marks.video=nil; return true end
     if config.clear_marks_false and n==config.clear_marks_false then return false end
     if not kind or kind=='all' then self.marks={}
     else self.marks[kind]=nil end
+    if config.clear_returns_false_after_success then return false end
     return true
   end
   function t:GetIsTrackLocked(kind,i) return self.locks[kind][i] end
@@ -476,6 +483,44 @@ do
   check(type(msg)=='string' and not msg:lower():find('nothing was written',1,true),
     'partial failure does not claim nothing was written',msg)
   restored(t,'partial generation')
+end
+
+
+-- December screenshots: clearing marks aborts every range mode before insertion.
+for _,config in ipairs({
+  {clear_all_refused=true}, {clear_all_throws=true},
+  {clear_returns_false_after_success=true}, {set_returns_false_after_success=true},
+  {clear_partial=true},
+}) do
+  local t=fixture(config)
+  local success,msg=run(t)
+  check(success,'verified mark state permits compatible API responses',msg)
+  check(#t.tracks.video[2]==2,'compatible mark operations produce expected output count')
+  restored(t,'compatible mark responses')
+end
+for _,config in ipairs({{clear_never_changes=true},
+                        {clear_all_refused=true,clear_audio_refused=true}}) do
+  local t=fixture(config)
+  local success,msg=run(t)
+  check(not success,'uncleared marks prevent generation',msg)
+  check(not t.calls.insert,'uncleared marks never reach insertion')
+  check(type(msg)=='string' and msg:find('Could not clear timeline In/Out points',1,true),
+    'clearing error names the actual failing step',msg)
+  restored(t,'uncleared mark failure')
+end
+do
+  local t=fixture({clear_all_refused=true})
+  t.marks={}; t.before.marks={}
+  local success,msg=run(t)
+  check(success,'already-empty marks do not require a successful clear return',msg)
+  restored(t,'already-empty marks')
+end
+-- Unknown state must never be mistaken for a successfully cleared range.
+do
+  local t=fixture({mark_read_nil=2})
+  local success,msg=run(t)
+  check(not success and not t.calls.insert,'unreadable pre-insert marks fail closed',msg)
+  restored(t,'unreadable clear verification')
 end
 
 check(next(files)==nil,'temporary setting documents are cleaned up after all runs')

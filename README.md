@@ -23,11 +23,12 @@ Drop it in Resolve's Scripts folder and it appears under
 
 Free and MIT-licensed. Works offline, forever.
 
-Status: **v0.9.1.** This release repairs timeline validation and failure cleanup
-for repeated generation. Earlier typography measurements were made in Resolve
-Studio 21.0.4 on macOS; marked inserts and Fusion imports were also checked in
-21.1.1.10. See `TESTING.md` for validation coverage and remaining manual checks,
-`RESEARCH.md` for the measurements, and `CHANGELOG.md` for the repair notes.
+Status: **v0.9.2.** This release verifies actual In/Out marks, supports separate
+video/audio clearing when the combined operation fails, and reports the specific
+failed step. It retains the timeline protection from 0.9.1. The actual Generate
+button was checked in Resolve Studio 21.2.1.7 on macOS; Morgan's exact original
+failure remains unconfirmed. See `REPAIR-NOTES.md` and `TESTING.md` for evidence
+and limitations, and `CHANGELOG.md` for release history.
 
 ---
 

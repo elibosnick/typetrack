@@ -1,7 +1,7 @@
 --[[
 ================================================================================
   TypeTrack  --  automatic editorial typography for DaVinci Resolve
-  Version 0.9.1
+  Version 0.9.2
   MIT License. See LICENSE.
 
   WHAT IT DOES
@@ -46,7 +46,7 @@
 
 local TT = {
   NAME    = "TypeTrack",
-  VERSION = "0.9.1",
+  VERSION = "0.9.2",
 }
 
 --------------------------------------------------------------------------------
@@ -1023,23 +1023,87 @@ local function snapshotMarks(timeline)
   return snap
 end
 
-local function restoreMarks(timeline, snap)
-  local errors = {}
-  local function attempt(fn, message)
-    local ok, value = pcall(fn)
-    if not ok or value ~= true then errors[#errors + 1] = message end
+-- Resolve's status return is not proof of the resulting timeline state.
+-- Read back every mark operation, including no-op clears and restoration.
+local function readMarksChecked(timeline)
+  local ok, marks = pcall(function() return timeline:GetMarkInOut() end)
+  if not ok or type(marks) ~= "table" then
+    return nil, "Cannot read timeline In/Out points."
   end
-  attempt(function() return timeline:ClearMarkInOut("all") end, "Could not clear temporary In/Out points.")
   for _, kind in ipairs({ "video", "audio" }) do
-    local v = snap and snap[kind]
-    if v and (v["in"] ~= nil or v.out ~= nil) then
-      attempt(function() return timeline:SetMarkInOut(v["in"], v.out, kind) end,
-        "Could not restore " .. kind .. " In/Out points.")
+    if marks[kind] ~= nil and type(marks[kind]) ~= "table" then
+      return nil, "Cannot read " .. kind .. " In/Out points."
     end
   end
-  local ok, current = pcall(function() return timeline:GetMarkInOut() end)
-  if not ok or type(current) ~= "table" then
-    errors[#errors + 1] = "Could not verify restored In/Out points."
+  return marks
+end
+
+local function hasMarks(marks, kind)
+  local v = marks[kind] or {}
+  return v["in"] ~= nil or v.out ~= nil
+end
+
+local function describeMarks(marks)
+  if not marks then return "unreadable" end
+  local parts = {}
+  for _, kind in ipairs({ "video", "audio" }) do
+    local v = marks[kind] or {}
+    parts[#parts + 1] = kind .. "=" .. tostring(v["in"]) .. ".." .. tostring(v.out)
+  end
+  return table.concat(parts, ", ")
+end
+
+local function clearMarksVerified(timeline)
+  local marks, err = readMarksChecked(timeline)
+  if not marks then return false, err end
+  if not hasMarks(marks, "video") and not hasMarks(marks, "audio") then return true end
+  local ok, status = pcall(function() return timeline:ClearMarkInOut("all") end)
+  marks, err = readMarksChecked(timeline)
+  if not marks then return false, err end
+  -- Some contexts refuse the combined operation. Clear only what remains,
+  -- then verify both kinds; never proceed with an unverified audio range.
+  for _, kind in ipairs({ "video", "audio" }) do
+    if hasMarks(marks, kind) then
+      pcall(function() timeline:ClearMarkInOut(kind) end)
+    end
+  end
+  marks, err = readMarksChecked(timeline)
+  if not marks then return false, err end
+  if hasMarks(marks, "video") or hasMarks(marks, "audio") then
+    return false, "Could not clear timeline In/Out points (combined call "
+      .. (ok and tostring(status) or "raised an error") .. "; remaining "
+      .. describeMarks(marks) .. "). No unverified insert will be attempted."
+  end
+  return true
+end
+
+local function setMarksVerified(timeline, a, b, kind)
+  local ok, status = pcall(function() return timeline:SetMarkInOut(a, b, kind) end)
+  local marks, err = readMarksChecked(timeline)
+  if not marks then return false, err end
+  local v = marks[kind] or {}
+  if v["in"] ~= a or v.out ~= b then
+    return false, "Could not set " .. kind .. " In/Out points (requested "
+      .. tostring(a) .. ".." .. tostring(b) .. "; call "
+      .. (ok and tostring(status) or "raised an error") .. "; read back "
+      .. describeMarks(marks) .. ")."
+  end
+  return true
+end
+
+local function restoreMarks(timeline, snap)
+  local errors = {}
+  local cleared, clearError = clearMarksVerified(timeline)
+  if not cleared then errors[#errors + 1] = clearError end
+  for _, kind in ipairs({ "video", "audio" }) do
+    local v = snap and snap[kind]
+    if v and v["in"] ~= nil and v.out ~= nil then
+      local ok, err = setMarksVerified(timeline, v["in"], v.out, kind)
+      if not ok then errors[#errors + 1] = "Restoration: " .. err end
+    end
+  end
+  local current, err = readMarksChecked(timeline)
+  if not current then errors[#errors + 1] = err
   else
     for _, kind in ipairs({ "video", "audio" }) do
       local wanted, actual = (snap and snap[kind]) or {}, current[kind] or {}
@@ -1122,14 +1186,14 @@ local function setVideoRangeVerified(timeline, startF, stopF)
   if not validFrame(a) or not validFrame(b) or b < a then
     error("Refusing an invalid Fusion clip range.")
   end
-  if timeline:ClearMarkInOut("all") ~= true
-      or timeline:SetMarkInOut(a, b, "video") ~= true then
-    error("Resolve refused the requested In/Out range; no clip was inserted.")
-  end
-  local m = timeline:GetMarkInOut()
-  local v = m and m.video
-  if not v or v["in"] ~= a or v.out ~= b then
-    error("Resolve did not retain the requested In/Out range; no clip was inserted.")
+  local cleared, clearError = clearMarksVerified(timeline)
+  if not cleared then error(clearError) end
+  local set, setError = setMarksVerified(timeline, a, b, "video")
+  if not set then error(setError .. " No clip was inserted.") end
+  local marks, err = readMarksChecked(timeline)
+  if not marks then error(err) end
+  if hasMarks(marks, "audio") then
+    error("Unexpected audio In/Out points after setting the video range; no clip was inserted.")
   end
 end
 
@@ -1148,7 +1212,8 @@ local function insertVerified(timeline, startF, stopF, state)
       .. "Clear previous typography yourself or use Add Empty Video Track and select it in Resolve; no new timeline is needed.")
   end
   state.pending = item
-  if timeline:ClearMarkInOut("all") ~= true then error("Could not clear temporary In/Out points.") end
+  local cleared, clearError = clearMarksVerified(timeline)
+  if not cleared then error(clearError) end
   if not verifyItemRange(item, startF, stopF) then
     error(string.format("Resolve inserted the wrong clip range (requested %d-%d; received %s-%s, duration %s).",
       startF, stopF - 1, tostring(item:GetStart()), tostring(item:GetEnd()), tostring(item:GetDuration())))

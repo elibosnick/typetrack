@@ -1,6 +1,22 @@
-# TypeTrack — validation and acceptance checks (v0.9.1)
+# TypeTrack — validation and acceptance checks (v0.9.2)
 
-## Validation scope
+## 0.9.2 validation — 2026-12-06
+
+386 original assertions and 328 timeline assertions pass. The new regressions
+produce 13 failed assertions against 0.9.1, including the exact error wording in
+Morgan's screenshots under simulated combined-clear refusal and false returns.
+
+In Resolve Studio 21.2.1.7 on macOS, the actual Generate button completed an
+In/Out run and a second Whole timeline run with the same window left open.
+The first test output was removed before the second run. Each created a
+134-frame composition. Audio/subtitle timings, timeline end, both original
+In/Out pairs, and all track locks were preserved. Exported output was inspected.
+
+The original 0.9.1 button also succeeds in this local test project. Morgan's exact
+Resolve build/project failure has NOT been reproduced; this is a verified repair
+of the implicated compatibility paths, awaiting confirmation in his project.
+
+## Previous validation scope
 
 The original typography, highlight, and fitting measurements were made in Resolve
 Studio 21.0.4 on macOS. They are recorded in `RESEARCH.md`.
